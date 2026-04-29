@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html>
+    <head>
+
+
+    </head>
+    <body>
+        <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+
+
+        <script>
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const renderer = new THREE.WebGLRenderer();
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const uniforms = {
+  time: { value: 0 },
+  resolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+  size: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+  scrollOffset: { value: new THREE.Vector2(0, 0) },
+  scrollSize: { value: new THREE.Vector2(1, 1) },
+  zoom: { value: 16.0 }
+};
+
+const vertexShader = `
+varying vec2 vUv;
+
+void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const fragmentShader = `
+#define parallaxIntensity 4.0
+
+uniform float time;
+uniform vec2 resolution;
+uniform vec2 size;
+uniform vec2 scrollOffset;
+uniform vec2 scrollSize;
+uniform float zoom;
+
+varying vec2 vUv;
+
+// ---------- HASH ----------
+float hash(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 34.345);
+    return fract(p.x * p.y);
+}
+
+vec2 hash2(vec2 p) {
+    return vec2(hash(p), hash(p + 19.19)) * 2.0 - 1.0;
+}
+
+// ---------- NOISE ----------
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    return mix(
+        mix(dot(hash2(i), f),
+            dot(hash2(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0)), u.x),
+        mix(dot(hash2(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0)),
+            dot(hash2(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+// ---------- FBM ----------
+float fbm(vec2 p) {
+    float v = 0.0;
+    v += noise(p) * 0.5;
+    p *= 2.0;
+    v += noise(p) * 0.25;
+    p *= 2.0;
+    v += noise(p) * 0.125;
+    return v;
+}
+
+// ---------- MULTI NEBULA ----------
+vec3 nebula(vec2 uv) {
+    float t = time * 0.01;
+
+    // -------- слой 1 (большие облака)
+    vec2 p1 = uv * 1.2;
+    p1 += vec2(fbm(p1 + t), fbm(p1 - t)) * 0.4;
+    float n1 = fbm(p1);
+
+    // -------- слой 2 (средние)
+    vec2 p2 = uv * 2.5;
+    p2 += vec2(fbm(p2 - t), fbm(p2 + t)) * 0.3;
+    float n2 = fbm(p2);
+
+    // -------- слой 3 (мелкие детали)
+    vec2 p3 = uv * 5.0;
+    float n3 = fbm(p3 + t);
+
+    // цвета
+    vec3 c1 = vec3(0.05, 0.1, 0.2);
+    vec3 c2 = vec3(0.2, 0.4, 0.9);
+    vec3 c3 = vec3(0.1, 0.8, 0.6);
+
+    vec3 col = vec3(0.0);
+
+    col += mix(c1, c2, n1) * n1 * 1.2;
+    col += mix(c2, c3, n2) * n2 * 0.8;
+    col += c3 * n3 * 0.4;
+
+    return col;
+}
+
+// ---------- ORIGINAL STARS ----------
+vec3 stars(vec2 fragCoord, vec2 scrollPos, float scale) {
+
+    vec3 stars = vec3(0.0);
+
+    for (float starsize = 3.0; starsize > 0.0; starsize -= 0.5) {
+
+        float cellsize = starsize * 100.0;
+        float ratio = starsize / cellsize;
+
+        float c1 = hash(vec2(starsize)) * 500.0;
+        float c2 = 50.0 * starsize;
+
+        vec2 coord = fragCoord
+            + vec2(c1, c1)
+            + (scrollPos * vec2(c2, c2) * parallaxIntensity) / scale;
+
+        vec2 luv = mod(coord, cellsize) / cellsize;
+        vec2 cell = floor(coord / cellsize);
+
+        float r1 = hash(cell + vec2(1.0));
+        float r2 = hash(cell);
+
+        vec2 col = luv - clamp(vec2(r1, r2), ratio, 1.0 - ratio);
+        col /= ratio * 0.7;
+
+        float lensq = dot(col, col);
+
+        float core = exp(-lensq);
+        float glow = 1.0 / (1.0 + lensq);
+
+        float intensity = core + 0.3 * glow;
+
+        stars += vec3(intensity);
+    }
+
+    return stars;
+}
+
+// ---------- MAIN ----------
+void main() {
+
+    vec2 fragCoord = vUv * size;
+
+    // центрированные UV
+    vec2 uv = (fragCoord - size * 0.5) / size.y;
+
+    uv *= zoom / 16.0;
+
+    vec2 scrollPos = vec2(0.0);
+    if (scrollSize.x > 0.0) scrollPos.x = scrollOffset.x / scrollSize.x;
+    if (scrollSize.y > 0.0) scrollPos.y = scrollOffset.y / scrollSize.y;
+
+    uv += scrollPos * 0.01 * parallaxIntensity;
+    uv += fbm(uv + time * 0.02) * 0.01;
+
+    vec3 color = vec3(0.0);
+
+    // 🌌 много туманностей
+    color += nebula(uv) * 1.5;
+
+    // ⭐ звезды
+    color += stars(fragCoord, scrollPos, zoom / 16.0);
+
+    float vignette = smoothstep(1.5, 0.2, length(uv));
+    color *= vignette;
+
+    gl_FragColor = vec4(color, 1.0);
+}
+`;
+
+const material = new THREE.ShaderMaterial({
+    uniforms: uniforms,
+    vertexShader: vertexShader,
+    fragmentShader: fragmentShader
+});
+
+const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+scene.add(mesh);
+
+function animate() {
+  requestAnimationFrame(animate);
+  uniforms.time.value += 0.02;
+  renderer.render(scene, camera);
+}
+
+animate();
+</script>
+
+    </body>
+
+
+
+</html>
